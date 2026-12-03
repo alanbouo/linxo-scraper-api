@@ -208,12 +208,38 @@ async def lire_soldes(page) -> JSONResponse:
         logger.warning("Marker 'Ajouter un compte' not found on %s", page.url)
     texte = await page.inner_text("body")
     comptes = analyser_soldes(texte)
+    releve = {
+        "date": datetime.now().strftime("%Y-%m-%d"),
+        "comptes": comptes,
+    }
+
+    # Pousse le releve vers boudget (meme hote et meme cle que le webhook du CSV).
+    boudget_url = os.getenv("BOUDGET_WEBHOOK_URL")
+    pousse, erreur = False, None
+    if not comptes:
+        erreur = "aucun compte lu : releve non envoye"
+    elif boudget_url:
+        cible = boudget_url.replace("/webhook/linxo", "/webhook/soldes")
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                r = await client.post(cible, json=releve,
+                                      headers={"X-Api-Key": os.getenv("BOUDGET_API_KEY") or ""})
+            if r.status_code == 200:
+                pousse = True
+            else:
+                erreur = f"Status {r.status_code}: {r.text[:200]}"
+        except Exception as e:  # noqa: BLE001
+            erreur = f"{type(e).__name__}: {e}"
+    else:
+        erreur = "BOUDGET_WEBHOOK_URL not configured"
+
     return JSONResponse(content={
         "message": "Balances read",
-        "date": datetime.now().strftime("%Y-%m-%d"),
+        **releve,
         "url": page.url,
         "nb_comptes": len(comptes),
-        "comptes": comptes,
+        "boudget_webhook_sent": pousse,
+        "boudget_webhook_error": erreur,
         "texte_brut": texte[:20000],
     })
 
