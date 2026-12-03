@@ -5,7 +5,7 @@ import re, ast, textwrap, unicodedata
 
 src = open("main.py").read()
 tree = ast.parse(src)
-noms = {"SECTIONS_SOLDES", "RE_MONTANT"}
+noms = {"SECTIONS_SOLDES", "SECTIONS_PARENTES", "RE_MONTANT"}
 morceaux = []
 for n in tree.body:
     if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) in noms:
@@ -39,8 +39,39 @@ Crédit Agricole - Anjou-Maine
 Ajouter un compte
 """
 
+TEXTE_REPLIE = """Mes comptes
+300,00 €
+Epargne
+290,00 €
+Epargne liquide
+100,00 €
+Livret A (x1)
+Crédit Agricole
+100,00 €
+Epargne financière
+190,00 €
+Courants
+10,00 €
+Compte (x2)
+Banque
+10,00 €
+Ajouter un compte
+15.04.26
+Compte (x2)
+Banque
+-5,00 €
+"""
+
+
+def test_section_repliee_et_arret_au_bouton():
+    c = analyser(TEXTE_REPLIE)
+    assert [(x["compte"], x["solde"]) for x in c] == [
+        ("Livret A (x1)", 100.0), ("Compte (x2)", 10.0), ("Epargne financière", 190.0)]
+    assert c[-1]["synthetique"] is True
+
+
 def test_analyse():
-    c = analyser(TEXTE)
+    c = [x for x in analyser(TEXTE) if not x.get("synthetique")]
     assert [(x["compte"], x["solde"], x["section"]) for x in c] == [
         ("Livret A (x0934)", 902.41, "Epargne liquide"),
         ("Livret A (x4832)", 14879.45, "Epargne liquide"),
@@ -49,4 +80,4 @@ def test_analyse():
     ]
 
 if __name__ == "__main__":
-    test_analyse(); print("ok")
+    test_analyse(); test_section_repliee_et_arret_au_bouton(); print("ok")

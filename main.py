@@ -139,8 +139,9 @@ async def teardown_playwright(playwright, browser, context):
 SECTIONS_SOLDES = (
     "epargne", "epargne liquide", "epargne financiere", "epargne retraite et salariale",
     "autre", "credits", "comptes", "comptes courants", "assurance vie", "total",
-    "patrimoine", "bourse", "immobilier", "divers",
+    "patrimoine", "bourse", "immobilier", "divers", "courants", "mes comptes",
 )
+SECTIONS_PARENTES = ("epargne", "mes comptes")
 RE_MONTANT = re.compile(r"^[-+\u2212]?\s*\d[\d\s\u202f\u00a0]*,\d{2}\s*\u20ac$")
 
 
@@ -163,8 +164,11 @@ def analyser_soldes(texte: str) -> list[dict]:
     compte, trois lignes consecutives nom / etablissement / montant. A ajuster d'apres
     le texte brut renvoye par /soldes.
     """
+    # La liste des comptes s'arrete au bouton « Ajouter un compte » ; ce qui suit est
+    # la liste des operations recentes.
+    texte = texte.split("Ajouter un compte")[0]
     lignes = [l.strip() for l in texte.splitlines() if l.strip()]
-    comptes, section = [], None
+    comptes, section, totaux = [], None, {}
     for i, ligne in enumerate(lignes):
         if not RE_MONTANT.match(ligne):
             if _sans_accent(ligne) in SECTIONS_SOLDES:
@@ -172,12 +176,26 @@ def analyser_soldes(texte: str) -> list[dict]:
             continue
         if i < 2:
             continue
+        if _sans_accent(lignes[i - 1]) in SECTIONS_SOLDES:
+            totaux[lignes[i - 1]] = _montant(ligne)  # total affiche d'une section
+            continue
         etab, nom = lignes[i - 1], lignes[i - 2]
         if RE_MONTANT.match(etab) or RE_MONTANT.match(nom):
             continue
         if _sans_accent(etab) in SECTIONS_SOLDES or _sans_accent(nom) in SECTIONS_SOLDES:
             continue
         comptes.append({"compte": nom, "etablissement": etab, "solde": _montant(ligne), "section": section})
+    # Une section repliee affiche son total sans lister ses comptes : on le garde
+    # comme un compte a part pour que la somme reste juste. Les sections parentes
+    # (Epargne, Mes comptes) regroupent les autres et sont ignorees.
+    for nom_section, total in totaux.items():
+        if _sans_accent(nom_section) in SECTIONS_PARENTES:
+            continue
+        somme = round(sum(c["solde"] for c in comptes if c["section"] == nom_section), 2)
+        if abs(total - somme) >= 0.005:
+            comptes.append({"compte": nom_section, "etablissement": None,
+                            "solde": round(total - somme, 2), "section": nom_section,
+                            "synthetique": True})
     return comptes
 
 
