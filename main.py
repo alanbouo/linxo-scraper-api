@@ -3,6 +3,9 @@ from fastapi.responses import StreamingResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 import os
+import re
+import unicodedata
+from datetime import datetime
 import logging
 import asyncio
 import platform
@@ -133,9 +136,83 @@ async def teardown_playwright(playwright, browser, context):
     if playwright:
         await playwright.stop()
 
+SECTIONS_SOLDES = (
+    "epargne", "epargne liquide", "epargne financiere", "epargne retraite et salariale",
+    "autre", "credits", "comptes", "comptes courants", "assurance vie", "total",
+    "patrimoine", "bourse", "immobilier", "divers",
+)
+RE_MONTANT = re.compile(r"^[-+\u2212]?\s*\d[\d\s\u202f\u00a0]*,\d{2}\s*\u20ac$")
+
+
+def _sans_accent(texte: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", texte) if unicodedata.category(c) != "Mn"
+    ).lower().strip()
+
+
+def _montant(texte: str) -> float:
+    t = texte.replace("\u2212", "-").replace("\u20ac", "")
+    t = "".join(c for c in t if c.isdigit() or c in ",-")
+    return float(t.replace(",", "."))
+
+
+def analyser_soldes(texte: str) -> list[dict]:
+    """Extrait (compte, etablissement, solde, section) du texte de la page des comptes.
+
+    Mise en page supposee : une ligne de section suivie de son total, puis, pour chaque
+    compte, trois lignes consecutives nom / etablissement / montant. A ajuster d'apres
+    le texte brut renvoye par /soldes.
+    """
+    lignes = [l.strip() for l in texte.splitlines() if l.strip()]
+    comptes, section = [], None
+    for i, ligne in enumerate(lignes):
+        if not RE_MONTANT.match(ligne):
+            if _sans_accent(ligne) in SECTIONS_SOLDES:
+                section = ligne
+            continue
+        if i < 2:
+            continue
+        etab, nom = lignes[i - 1], lignes[i - 2]
+        if RE_MONTANT.match(etab) or RE_MONTANT.match(nom):
+            continue
+        if _sans_accent(etab) in SECTIONS_SOLDES or _sans_accent(nom) in SECTIONS_SOLDES:
+            continue
+        comptes.append({"compte": nom, "etablissement": etab, "solde": _montant(ligne), "section": section})
+    return comptes
+
+
+async def lire_soldes(page) -> JSONResponse:
+    """Lit la page des comptes de Linxo apres connexion et renvoie les soldes."""
+    logger.info("Reading account balances")
+    try:
+        await page.wait_for_selector("text=Ajouter un compte", timeout=20000)
+    except PlaywrightTimeoutError:
+        logger.warning("Marker 'Ajouter un compte' not found on %s", page.url)
+    texte = await page.inner_text("body")
+    comptes = analyser_soldes(texte)
+    return JSONResponse(content={
+        "message": "Balances read",
+        "date": datetime.now().strftime("%Y-%m-%d"),
+        "url": page.url,
+        "nb_comptes": len(comptes),
+        "comptes": comptes,
+        "texte_brut": texte[:20000],
+    })
+
+
 @app.get("/export-csv", response_description="CSV file with transaction data")
 async def export_linxo_csv(api_key: str = Depends(verify_api_key)) -> JSONResponse:
     """Export transaction data from Linxo to CSV"""
+    return await executer_export("csv")
+
+
+@app.get("/soldes", response_description="Account balances read from Linxo")
+async def soldes_linxo(api_key: str = Depends(verify_api_key)) -> JSONResponse:
+    """Read account balances (savings, loans...) from Linxo"""
+    return await executer_export("soldes")
+
+
+async def executer_export(mode: str) -> JSONResponse:
     # Get credentials from environment
     email = os.getenv("LINXO_EMAIL")
     password = os.getenv("LINXO_PASSWORD")
@@ -547,6 +624,9 @@ async def export_linxo_csv(api_key: str = Depends(verify_api_key)) -> JSONRespon
                 detail="Timeout while trying to log in to Linxo. The login form might have changed or the service is unavailable."
             )
         
+        if mode == "soldes":
+            return await lire_soldes(page)
+
         # Navigate to transaction history
         logger.info("Navigating to transaction history")
         await page.goto("https://wwws.linxo.com/secured/history.page#Search;pageNumber=0;excludeDuplicates=false", timeout=30000)
